@@ -4,31 +4,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "libdspx.h"
 
-typedef struct {
-  uint16_t fmt_type;
-  uint16_t num_channels;
-  uint32_t sample_rate;
-  uint32_t byte_rate;
-  uint16_t block_align;
-  uint16_t bits_per_sample;
-} WavFmtInfo;
+typedef void (*decoder_planar_fn)(const uint8_t *in, dspx_buffer *out, int frames, int channels);
 
-typedef struct {
-  int num_channels;
-  int num_frames;
-  float **data;
-} AudioBuffer;
+void decode_pcm16_planar(const uint8_t *in, dspx_buffer *out, int frames, int channels);
+void decode_pcm24_planar(const uint8_t *in, dspx_buffer *out, int frames, int channels);
+void decode_pcm32_planar(const uint8_t *in, dspx_buffer *out, int frames, int channels);
+void decode_f32_planar(const uint8_t *in, dspx_buffer *out, int frames, int channels);
 
-typedef void (*decoder_planar_fn)(const uint8_t *in, AudioBuffer *out, int frames, int channels);
-
-void decode_pcm16_planar(const uint8_t *in, AudioBuffer *out, int frames, int channels);
-void decode_pcm24_planar(const uint8_t *in, AudioBuffer *out, int frames, int channels);
-void decode_pcm32_planar(const uint8_t *in, AudioBuffer *out, int frames, int channels);
-void decode_f32_planar(const uint8_t *in, AudioBuffer *out, int frames, int channels);
-
-static AudioBuffer *ab_alloc(int channels, int frames) {
-  AudioBuffer *ab = (AudioBuffer*)malloc(sizeof *ab);
+static dspx_buffer *ab_alloc(int channels, int frames) {
+  dspx_buffer *ab = (dspx_buffer*)malloc(sizeof *ab);
   if (!ab) return NULL;
   ab->num_channels = channels;
   ab->num_frames = frames;
@@ -44,12 +30,12 @@ static AudioBuffer *ab_alloc(int channels, int frames) {
   return ab;
 }
 
-static void ab_free(AudioBuffer *ab) {
+void dspx_buffer_free(dspx_buffer *ab) {
   if (!ab) return;
   for (int ch = 0; ch < ab->num_channels; ch++) {
-    free(ab->data);
-    free(ab);
+    free(ab->data[ch]);
   }
+  free(ab);
 }
 
 // reads 4 bytes from file, little endian
@@ -72,8 +58,7 @@ static int read_u16_le(FILE *fp, uint16_t *v) {
   return 1;
 }
 
-int main() {
-  const char *path = "input.wav";
+int dspx_wav_load(const char *path, dspx_buffer **out_buf, dspx_wav_info *out_info) {
   FILE *fp = fopen(path, "rb");
   if (!fp) {
     perror("open");
@@ -96,13 +81,12 @@ int main() {
   }
 
   // read "WAVE" (4 bytes)
-  if (fread(wave, 1, 4, fp) != 4 || memcmp(riff, "WAVE", 4) != 0) {
+  if (fread(wave, 1, 4, fp) != 4 || memcmp(wave, "WAVE", 4) != 0) {
     fprintf(stderr, "Not WAVE\n");
     return 1;
   }
 
   // scan chunks until we find fmt and data
-  WavFmtInfo fmt = {0};
   long data_offset = -1;
   uint32_t data_size = 0;
 
@@ -125,13 +109,13 @@ int main() {
     if (!memcmp(id, "fmt ", 4)) {
       // read fmt body
       // fmt length?
-      if (!read_u16_le(fp, &fmt.fmt_type)) {fprintf(stderr, "fmt read err\n"); return 1;}
-      if (!read_u16_le(fp, &fmt.num_channels)) return 1;
-      if (!read_u32_le(fp, &fmt.sample_rate)) return 1;
+      if (!read_u16_le(fp, &out_info->fmt_type)) {fprintf(stderr, "fmt read err\n"); return 1;}
+      if (!read_u16_le(fp, &out_info->num_channels)) return 1;
+      if (!read_u32_le(fp, &out_info->sample_rate)) return 1;
       uint32_t byte_rate;
       if (!read_u32_le(fp, &byte_rate)) return 1;
-      if (!read_u16_le(fp, &fmt.block_align)) return 1;
-      if (!read_u16_le(fp, &fmt.bits_per_sample)) return 1;
+      if (!read_u16_le(fp, &out_info->block_align)) return 1;
+      if (!read_u16_le(fp, &out_info->bits_per_sample)) return 1;
 
       // skip any fmt extension bytes for now
       uint32_t consumed = 16; //bytes
@@ -156,14 +140,14 @@ int main() {
     }
   }
 
-  if (fmt.num_channels == 0 || data_offset < 0) {
+  if (out_info->num_channels == 0 || data_offset < 0) {
     fprintf(stderr, "Missing fmt or data chunk\n");
     return 1;
   }
 
   // compute frame count / basic validation
-  const int channels = fmt.num_channels;
-  const int bps = fmt.bits_per_sample;
+  const int channels = out_info->num_channels;
+  const int bps = out_info->bits_per_sample;
   const int bytes_per_sample = bps / 8;
   const int block_align = channels * bytes_per_sample;
   if (block_align == 0 || (data_size % block_align) != 0) {
@@ -190,35 +174,34 @@ int main() {
   fclose(fp);
 
   // Allocate audio buffer
-  AudioBuffer *ab = ab_alloc(channels, frames);
-  if (!ab) { fprintf(stderr, "OOM AudioBuffer\n"); free(raw); return 1;}
+  dspx_buffer *ab = ab_alloc(channels, frames);
+  if (!ab) { fprintf(stderr, "OOM dspx_buffer\n"); free(raw); return 1;}
 
   // Choose decoder
   decoder_planar_fn dec = NULL;
-  if (fmt.fmt_type == 1) { // fmt type PCM Integer
+  if (out_info->fmt_type == 1) { // fmt type PCM Integer
     if (bps == 16) dec = decode_pcm16_planar;
     else if (bps == 24) dec = decode_pcm24_planar;
     else if (bps == 32) dec = decode_pcm32_planar;
-  } else if (fmt.fmt_type == 3) { // fmt type IEEE float
+  } else if (out_info->fmt_type == 3) { // fmt type IEEE float
     if (bps == 32) dec = decode_f32_planar;
     // maybe support bps 64 later
   }
   if (!dec) {
-    fprintf(stderr, "Unsupported WAV format: fmt=%u, bits=%u\n", fmt.fmt_type, bps);
+    fprintf(stderr, "Unsupported WAV format: fmt=%u, bits=%u\n", out_info->fmt_type, bps);
     // free and exit
-    free(raw); ab_free(ab); return 1;
+    free(raw); dspx_buffer_free(ab); return 1;
   }
 
   // decode raw samples
   dec(raw, ab, frames, channels);
 
   free(raw);
-  ab_free(ab);
 }
 
 
 
-void decode_pcm32_planar(const uint8_t *in, AudioBuffer *out, int frames, int channels) {
+void decode_pcm32_planar(const uint8_t *in, dspx_buffer *out, int frames, int channels) {
     const int bytes_per_sample = 4;
     const int frame_bytes = channels * bytes_per_sample;
     const float inv_scale = 1.0f / 2147483648.0f; // 2^31
@@ -239,7 +222,7 @@ void decode_pcm32_planar(const uint8_t *in, AudioBuffer *out, int frames, int ch
     }
 }
 
-void decode_pcm16_planar(const uint8_t *in, AudioBuffer *out, int frames, int channels) {
+void decode_pcm16_planar(const uint8_t *in, dspx_buffer *out, int frames, int channels) {
   const int bytes_per_sample = 2;
   const int frame_bytes = channels * bytes_per_sample;
   const float inv_scale = 1.0f / 32768.0f;
@@ -256,7 +239,7 @@ void decode_pcm16_planar(const uint8_t *in, AudioBuffer *out, int frames, int ch
   }
 }
 
-void decode_pcm24_planar(const uint8_t *in, AudioBuffer *out, int frames, int channels) {
+void decode_pcm24_planar(const uint8_t *in, dspx_buffer *out, int frames, int channels) {
   const int bytes_per_sample = 3;
   const int frame_bytes = channels * bytes_per_sample;
   const float inv_scale = 1.0f / 8388608.0f; // 2^23
@@ -275,7 +258,7 @@ void decode_pcm24_planar(const uint8_t *in, AudioBuffer *out, int frames, int ch
   }
 }
 
-void decode_f32_planar(const uint8_t *in, AudioBuffer *out, int frames, int channels) {
+void decode_f32_planar(const uint8_t *in, dspx_buffer *out, int frames, int channels) {
   const int bytes_per_sample = 4;
   const int frame_bytes = channels * bytes_per_sample;
 
